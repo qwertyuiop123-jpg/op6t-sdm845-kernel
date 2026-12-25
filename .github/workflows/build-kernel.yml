@@ -1,0 +1,194 @@
+name: Build OnePlus 6T SDM845 Kernel
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      kernel_tag:
+        description: "sdm845-mainline/linux tag or branch to build"
+        required: true
+        default: "sdm845-7.3.7-r0"
+        type: string
+      kernel_repo:
+        description: "Git repository URL for the SDM845 kernel source"
+        required: true
+        default: "https://gitlab.com/sdm845-mainline/linux.git"
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            bc \
+            bison \
+            flex \
+            libssl-dev \
+            libelf-dev \
+            libncurses-dev \
+            kmod \
+            zstd \
+            cpio \
+            rsync \
+            python3 \
+            xz-utils \
+            lz4
+          aarch64-linux-gnu-gcc --version
+          aarch64-linux-gnu-ld --version
+
+      - name: Shallow clone SDM845 kernel source
+        env:
+          KERNEL_TAG: ${{ inputs.kernel_tag || 'sdm845-7.3.7-r0' }}
+          KERNEL_REPO: ${{ inputs.kernel_repo || 'https://gitlab.com/sdm845-mainline/linux.git' }}
+        run: |
+          echo "Cloning ${KERNEL_REPO} @ ${KERNEL_TAG} ..."
+          git clone --depth 1 --branch "${KERNEL_TAG}" "${KERNEL_REPO}" linux-src
+          touch linux-src/.scmversion
+          head -n 10 linux-src/Makefile
+
+      - name: Configure kernel and verify mandatory options
+        run: |
+          cp config/base-6.16.config linux-src/.config
+          (
+            cd linux-src
+            ./scripts/kconfig/merge_config.sh -m .config ../config/upgrade-7.3.fragment
+            make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          )
+
+          check_cfg() {
+            local pattern="$1"
+            if ! grep -Eq "^${pattern}$" linux-src/.config; then
+              echo "::error::Missing required config entry matching: ${pattern}"
+              grep -E "^(# )?$(echo "${pattern}" | sed 's/=.*//; s/^# //; s/ is not set$//')" linux-src/.config || true
+              return 1
+            fi
+          }
+
+          FAIL=0
+          for pat in \
+            'CONFIG_GPIO_SHARED_PROXY=y' \
+            'CONFIG_DRM_MSM=y' \
+            'CONFIG_DRM_PANEL_SAMSUNG_S6E3FC2X01=y' \
+            'CONFIG_SCSI_UFS_QCOM=y' \
+            'CONFIG_EXT4_FS=y' \
+            'CONFIG_USB_GADGET=y' \
+            'CONFIG_USB_CONFIGFS=y' \
+            'CONFIG_USB_F_RNDIS=y' \
+            'CONFIG_USB_CONFIGFS_RNDIS=y' \
+            'CONFIG_IKCONFIG=y' \
+            'CONFIG_IKCONFIG_PROC=y' \
+            'CONFIG_RMI4_CORE=[ym]' \
+            'CONFIG_RMI4_I2C=[ym]' \
+            'CONFIG_ATH10K=[ym]' \
+            'CONFIG_ATH10K_SNOC=[ym]' \
+            'CONFIG_SND_SOC_TFA98XX=[ym]' \
+            'CONFIG_BATTERY_BQ27XXX=[ym]' \
+            'CONFIG_CHARGER_QCOM_SMB2=[ym]' \
+            'CONFIG_BATTERY_PMI8998_FG=[ym]' \
+            'CONFIG_OVERLAY_FS=[ym]' \
+            'CONFIG_BRIDGE=[ym]' \
+            'CONFIG_VETH=[ym]' \
+            'CONFIG_NF_TABLES=[ym]' \
+            'CONFIG_CGROUPS=y' \
+            'CONFIG_NAMESPACES=y' \
+            'CONFIG_MEMCG=y' \
+            'CONFIG_MODULE_COMPRESS_ZSTD=y' \
+            '# CONFIG_QCOM_PD_MAPPER is not set'; do
+            if ! check_cfg "$pat"; then
+              FAIL=1
+            fi
+          done
+          if [ "$FAIL" -ne 0 ]; then
+            exit 1
+          fi
+
+          KVER="$(make -C linux-src -s ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- kernelrelease)"
+          echo "Resolved KVER=${KVER}"
+          echo "KVER=${KVER}" >> "$GITHUB_ENV"
+
+      - name: Build kernel Image.gz, fajita DTB, and modules
+        run: |
+          make -C linux-src -j"$(nproc)" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            Image.gz qcom/sdm845-oneplus-fajita.dtb modules
+
+      - name: Stage and package kernel modules
+        run: |
+          mkdir -p mod_stage release
+          make -C linux-src ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            INSTALL_MOD_PATH="${GITHUB_WORKSPACE}/mod_stage" \
+            INSTALL_MOD_STRIP=1 \
+            modules_install
+          rm -f "${GITHUB_WORKSPACE}/mod_stage/lib/modules/${KVER}/build" \
+                "${GITHUB_WORKSPACE}/mod_stage/lib/modules/${KVER}/source"
+          depmod -b "${GITHUB_WORKSPACE}/mod_stage" "${KVER}"
+
+          MODDIR="${GITHUB_WORKSPACE}/mod_stage/lib/modules/${KVER}"
+          FAIL=0
+          for modpat in \
+            'ath10k_snoc.ko*' \
+            'rmi_i2c.ko*' \
+            'overlay.ko*' \
+            'bridge.ko*' \
+            'veth.ko*' \
+            'nf_tables.ko*' \
+            'snd-soc-tfa98xx.ko*' \
+            'bq27xxx_battery.ko*'; do
+            if ! find "$MODDIR" -name "$modpat" | grep -q .; then
+              echo "::error::Missing critical kernel module matching: ${modpat}"
+              FAIL=1
+            fi
+          done
+          if [ "$FAIL" -ne 0 ]; then
+            exit 1
+          fi
+
+          tar --numeric-owner --owner=0 --group=0 \
+            -czf "release/modules-${KVER}.tar.gz" \
+            -C mod_stage "lib/modules/${KVER}"
+
+      - name: Pack and verify boot image and release files
+        run: |
+          cat linux-src/arch/arm64/boot/Image.gz \
+              linux-src/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dtb > Image.gz-dtb
+          python3 scripts/pack_bootimg.py \
+            --kernel Image.gz-dtb \
+            --ramdisk assets/initrd.cpio.gz \
+            --output "release/boot-${KVER}.img" \
+            --verify
+
+          cp linux-src/.config "release/config-${KVER}"
+          cp linux-src/arch/arm64/boot/Image.gz "release/Image.gz"
+          cp linux-src/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dtb "release/sdm845-oneplus-fajita.dtb"
+          cp scripts/install-on-phone.sh "release/install-on-phone.sh"
+          chmod +x "release/install-on-phone.sh"
+
+          (
+            cd release
+            sha256sum * > SHA256SUMS.txt
+          )
+          ls -lh release/
+          cat release/SHA256SUMS.txt
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: op6t-kernel-${{ env.KVER }}
+          path: release/
+          retention-days: 30
