@@ -1,0 +1,29 @@
+// OnePlus 6T (fajita) rear camera VCM bindings (LC898217XC @0x72 main, @0x74 sub)
+
+&cci_i2c0 {
+	rear_cam_vcm: camera-lens@72 {
+		compatible = "onnn,lc898217xc";
+		reg = <0x72>;
+
+		vdd-supply = <&cam_vio_1p8>;
+		vana-supply = <&main_cam_vaf>;
+	};
+};
+
+&rear_cam {
+	lens-focus = <&rear_cam_vcm>;
+};
+
+&cci_i2c1 {
+	sub_cam_vcm: camera-lens@74 {
+		compatible = "onnn,lc898217xc";
+		reg = <0x74>;
+
+		vdd-supply = <&cam_vio_1p8>;
+		vana-supply = <&sub_cam_vaf>;
+	};
+};
+
+&sub_cam {
+	lens-focus = <&sub_cam_vcm>;
+};

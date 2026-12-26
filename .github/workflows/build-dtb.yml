@@ -1,0 +1,89 @@
+name: Build OnePlus 6T Fajita VCM DTB
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_tag:
+        description: "sdm845-mainline/linux tag or branch to build DTB from"
+        required: true
+        default: "sdm845-7.3.7-r0"
+        type: string
+      kernel_repo:
+        description: "Git repository URL for the SDM845 kernel source"
+        required: true
+        default: "https://gitlab.com/sdm845-mainline/linux.git"
+        type: string
+
+jobs:
+  build-dtb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      - name: Install DTB build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            device-tree-compiler \
+            bc \
+            bison \
+            flex \
+            make
+
+      - name: Shallow clone SDM845 kernel source
+        env:
+          KERNEL_TAG: ${{ inputs.kernel_tag || 'sdm845-7.3.7-r0' }}
+          KERNEL_REPO: ${{ inputs.kernel_repo || 'https://gitlab.com/sdm845-mainline/linux.git' }}
+        run: |
+          echo "Cloning ${KERNEL_REPO} @ ${KERNEL_TAG} ..."
+          git clone --depth 1 --branch "${KERNEL_TAG}" "${KERNEL_REPO}" linux-src
+
+      - name: Append OnePlus 6T VCM DTS fragment and build DTB
+        run: |
+          cat patches/fajita-vcm.dtsi >> linux-src/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts
+          make -C linux-src ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
+          make -C linux-src -j"$(nproc)" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- qcom/sdm845-oneplus-fajita.dtb
+
+      - name: Verify compiled DTB with dtc
+        run: |
+          mkdir -p out_dtb
+          cp linux-src/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dtb out_dtb/sdm845-oneplus-fajita-vcm.dtb
+          dtc -I dtb -O dts -o out_dtb/sdm845-oneplus-fajita-vcm.dts out_dtb/sdm845-oneplus-fajita-vcm.dtb
+
+          FAIL=0
+          for needle in \
+            'onnn,lc898217xc' \
+            'camera-lens@72' \
+            'camera-lens@74' \
+            'lens-focus' \
+            'vdd-supply' \
+            'vana-supply' \
+            'oneplus,fajita'; do
+            if ! grep -Fq "$needle" out_dtb/sdm845-oneplus-fajita-vcm.dts; then
+              echo "::error::Missing expected string in decompiled DTS: ${needle}"
+              FAIL=1
+            fi
+          done
+          if [ "$FAIL" -ne 0 ]; then
+            exit 1
+          fi
+
+          grep -n -C 5 'camera-lens@\|lens-focus' out_dtb/sdm845-oneplus-fajita-vcm.dts
+
+          (
+            cd out_dtb
+            sha256sum * > SHA256SUMS.txt
+          )
+          ls -lh out_dtb/
+          cat out_dtb/SHA256SUMS.txt
+
+      - name: Upload DTB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: op6t-fajita-vcm-dtb
+          path: out_dtb/
+          retention-days: 30

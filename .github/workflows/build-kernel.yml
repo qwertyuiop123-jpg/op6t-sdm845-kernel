@@ -61,6 +61,10 @@ jobs:
           echo "Cloning ${KERNEL_REPO} @ ${KERNEL_TAG} ..."
           git clone --depth 1 --branch "${KERNEL_TAG}" "${KERNEL_REPO}" linux-src
           touch linux-src/.scmversion
+          if [ -f patches/fajita-vcm.dtsi ]; then
+            echo "Appending patches/fajita-vcm.dtsi to sdm845-oneplus-fajita.dts ..."
+            cat patches/fajita-vcm.dtsi >> linux-src/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts
+          fi
           head -n 10 linux-src/Makefile
 
       - name: Configure kernel and verify mandatory options
